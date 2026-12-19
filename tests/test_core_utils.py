@@ -89,6 +89,9 @@ class TestDocMap:
         with open(unreadable_file, "w") as f:
             f.write("Content")
         os.chmod(unreadable_file, 0o000)  # Remove read permissions
+        if os.access(unreadable_file, os.R_OK):
+            os.chmod(unreadable_file, 0o666)
+            pytest.skip("file permissions do not restrict this user (running as root?)")
 
         doc_map = generate_doc_map(test_dir)
 
