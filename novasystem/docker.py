@@ -51,7 +51,7 @@ __nova_state="$1"
 __nova_command="$2"
 if [ -f "$__nova_state/env" ]; then . "$__nova_state/env" 2>/dev/null; fi
 if [ -f "$__nova_state/cwd" ]; then cd "$(cat "$__nova_state/cwd")" 2>/dev/null || true; fi
-trap '__nova_rc=$?; trap - EXIT; pwd > "$__nova_state/cwd" 2>/dev/null; export -p > "$__nova_state/env" 2>/dev/null; exit $__nova_rc' EXIT
+trap '__nova_rc=$?; trap - EXIT; __nova_dir=$PWD; printf "%s\n" "$__nova_dir" > "$__nova_state/cwd" 2>/dev/null; export -p > "$__nova_state/env" 2>/dev/null; exit $__nova_rc' EXIT
 eval "$__nova_command"
 """
 
