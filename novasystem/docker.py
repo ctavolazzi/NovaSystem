@@ -159,6 +159,25 @@ class _BoundedOutput:
         )
 
 
+def _close_stream(stream: Any) -> None:
+    """
+    Close the output stream of a command and its HTTP response.
+
+    Closing the socket also ends the thread reading from it, when a process
+    the command left in the background still holds the output open. Left to
+    the garbage collector, the response is closed at interpreter exit after
+    its socket, and Python prints an "Exception ignored" traceback.
+    """
+    response = getattr(stream, "_response", None)
+    for close in (getattr(stream, "close", None), getattr(response, "close", None)):
+        if close is None:
+            continue
+        try:
+            close()
+        except Exception as e:
+            logger.debug(f"Error closing a command's output stream: {str(e)}")
+
+
 class DockerExecutor:
     """
     Executes commands in isolated Docker containers.
@@ -524,6 +543,7 @@ CMD ["/bin/bash"]
                 stream_errors.append(str(e))
                 logger.debug(f"Output stream of '{command_str}' ended: {str(e)}")
 
+        stream = None
         try:
             api = self.client.api
             exec_id = api.exec_create(
@@ -534,11 +554,8 @@ CMD ["/bin/bash"]
                 stdin=False,
                 tty=False,
             )["Id"]
-            reader = threading.Thread(
-                target=drain,
-                args=(api.exec_start(exec_id, stream=True, demux=True),),
-                daemon=True,
-            )
+            stream = api.exec_start(exec_id, stream=True, demux=True)
+            reader = threading.Thread(target=drain, args=(stream,), daemon=True)
             reader.start()
 
             # Wait for the command itself rather than for the end of its
@@ -604,6 +621,9 @@ CMD ["/bin/bash"]
                 execution_time=execution_time,
                 status="error"
             )
+        finally:
+            if stream is not None:
+                _close_stream(stream)
 
     def run_commands(self, repo_dir: str, commands: List[Union[str, Command]]) -> List[CommandResult]:
         """

@@ -17,10 +17,11 @@ from .nova import Nova
 from .version import __version__
 
 # Configure logging
-def configure_logging() -> None:
+def configure_logging(verbose: bool = False) -> None:
     """
-    Log to the console and to ~/.novasystem.log.
+    Log to ~/.novasystem.log, and show warnings and errors on the console.
 
+    With verbose, the console shows every message, as the log file does.
     Called by main(), so that importing this module configures nothing. Does
     nothing if logging is already configured; without a writable home
     directory, logs go to the console only.
@@ -28,16 +29,21 @@ def configure_logging() -> None:
     root = logging.getLogger()
     if root.handlers:
         return
-    handlers: List[logging.Handler] = [logging.StreamHandler()]
+    console = logging.StreamHandler()
+    console.setLevel(logging.DEBUG if verbose else logging.WARNING)
+    console.setFormatter(logging.Formatter(
+        '%(asctime)s - %(name)s - %(levelname)s - %(message)s' if verbose else '%(levelname)s: %(message)s'
+    ))
+    handlers: List[logging.Handler] = [console]
     try:
-        handlers.append(logging.FileHandler(os.path.expanduser("~/.novasystem.log")))
+        log_file = logging.FileHandler(os.path.expanduser("~/.novasystem.log"))
+        log_file.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+        handlers.append(log_file)
     except OSError:
         pass
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        handlers=handlers
-    )
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    for handler in handlers:
+        root.addHandler(handler)
 
 
 logger = logging.getLogger(__name__)
@@ -168,6 +174,8 @@ def install_repository(args: argparse.Namespace) -> int:
             network_mode=args.network,
             docker_image=args.image,
             timeout=args.timeout,
+            # On stderr, so that --output json still prints only JSON.
+            progress=lambda message: print(message, file=sys.stderr, flush=True),
         )
 
         # Output result
@@ -254,7 +262,8 @@ def list_runs(args: argparse.Namespace) -> int:
             print(f"Found {len(runs)} runs")
 
             if runs:
-                print("\nID  | Repository                  | Status    | Success | Date")
+                # Same column widths as the rows below.
+                print(f"\n{'ID':<4} | {'Repository':<30} | {'Status':<9} | {'Success':<7} | Date")
                 print("-"*80)
 
                 for run in runs:
@@ -462,7 +471,7 @@ def main(args: Optional[List[str]] = None) -> int:
     parser = configure_parser()
     parsed_args = parser.parse_args(args)
 
-    configure_logging()
+    configure_logging(parsed_args.verbose)
 
     if not parsed_args.command:
         parser.print_help()

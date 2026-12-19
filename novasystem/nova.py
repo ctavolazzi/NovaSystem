@@ -7,7 +7,7 @@ This module provides the core functionality for automating repository installati
 import os
 import logging
 import time
-from typing import List, Dict, Any, Optional, Set
+from typing import Callable, List, Dict, Any, Optional, Set
 
 from .repository import RepositoryHandler, _redact_url
 from .parser import DocumentationParser, Command, repository_name_from_url
@@ -84,7 +84,8 @@ class Nova:
                           detect_type: bool = True,
                           network_mode: Optional[str] = None,
                           docker_image: Optional[str] = None,
-                          timeout: Optional[int] = None) -> Dict[str, Any]:
+                          timeout: Optional[int] = None,
+                          progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
         """
         Process a repository to extract installation commands and execute them.
 
@@ -104,6 +105,9 @@ class Nova:
             docker_image: Docker image for this installation, instead of the
                 one Nova was created with.
             timeout: Time limit for each command, in seconds.
+            progress: Called with a line of text as the installation
+                advances (the container starting, each command starting),
+                so that a caller can show what is happening.
 
         Returns:
             A dictionary with the results of the process.
@@ -122,6 +126,7 @@ class Nova:
             # Clone repository
             logger.info(f"Processing repository: {shown_url}")
             if RepositoryHandler.is_remote_url(repo_url):
+                self._report(progress, f"Cloning {shown_url}...")
                 clone_path = self.repo_handler.clone_repository(repo_url)
                 repo_path = clone_path
             else:
@@ -198,6 +203,11 @@ class Nova:
             if timeout:
                 executor.timeout = timeout
 
+            skipped = len(commands) - len(runnable)
+            self._report(progress, f"Found {len(runnable)} installation commands to run"
+                                   + (f" ({skipped} skipped)" if skipped else ""))
+            self._report(progress, f"Starting a container from {executor.image_name} "
+                                   "(building or pulling the image first if needed)...")
             container_id = executor.start_container(repo_path, mount=mount_local)
             if not container_id:
                 raise RuntimeError(executor.last_error or "Failed to start Docker container")
@@ -206,12 +216,18 @@ class Nova:
             # Execute commands
             results = []
             all_success = True
+            position = 0
 
             for cmd in commands:
                 if cmd.skip_reason or not all_success:
                     # Skipped, or after a failure: recorded, not run.
                     results.append(self._record_not_run(run_id, cmd))
                     continue
+
+                position += 1
+                lines = cmd.text.splitlines() or [""]
+                self._report(progress, f"Running command {position} of {len(runnable)}: {lines[0]}"
+                                       + (" ..." if len(lines) > 1 else ""))
 
                 # Log in database before execution
                 command_id = self.db_manager.log_command(
@@ -318,6 +334,17 @@ class Nova:
             # Remove the clone, if one was made
             if clone_path:
                 self.repo_handler.cleanup(clone_path)
+
+    @staticmethod
+    def _report(progress: Optional[Callable[[str], None]], message: str) -> None:
+        """Pass a progress message to the caller's callback, if there is one; never raises."""
+        logger.info(message)
+        if progress is None:
+            return
+        try:
+            progress(message)
+        except Exception as e:
+            logger.debug(f"Progress callback failed: {str(e)}")
 
     @staticmethod
     def _command_status(result: CommandResult) -> str:
