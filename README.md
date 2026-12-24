@@ -38,7 +38,7 @@ By using NovaSystem, you acknowledge these limitations and agree to exercise app
 Install NovaSystem using pip:
 
 ```bash
-pip install novasystem
+pip install git+https://github.com/ctavolazzi/NovaSystem.git
 ```
 
 ## Requirements
@@ -77,7 +77,7 @@ View details of a specific run:
 novasystem show-run 1
 ```
 
-For more information about the NovaSystem v0.1.1 repository installation tool, see the [documentation in the NovaSystem directory](./NovaSystem/README.md).
+Runs are saved in `novasystem.db` in the current folder. Set `NOVASYSTEM_DB_PATH` to a file path to keep them in one place. For all options, run `novasystem install --help`.
 
 # 🌟 Try it now! Introducing NovaGPT
 Big Announcement: Experience NovaGPT, a live instance proof-of-concept example of the Nova Process.
@@ -104,7 +104,7 @@ For those ready to dive in, here's how to get started with the latest version:
 1. **Install NovaSystem using pip:**
 
 ```bash
-pip install novasystem
+pip install git+https://github.com/ctavolazzi/NovaSystem.git
 ```
 
 2. **Ensure you have the prerequisites:**
@@ -137,7 +137,7 @@ cd NovaSystem
 2. **Install development dependencies:**
 
 ```bash
-pip install -e ".[dev]"
+pip install -e .
 ```
 
 Your participation and feedback are crucial to the iterative development process.
@@ -161,7 +161,7 @@ When using NovaSystem with the OpenAI API, you must comply with [OpenAI's Terms 
 NovaSystem's repository installation tool processes repository data locally on your machine. While the tool stores execution results in a local database, it does not transmit your repository data or credentials to any external servers. Please review the source code if you have specific privacy concerns.
 
 ## Security Notice
-While NovaSystem executes commands in isolated Docker containers to provide separation from your host system, no security measure is perfect. Users should review extracted installation commands before execution, especially from untrusted repositories. NovaSystem cannot guarantee the security or safety of third-party repository code.
+While NovaSystem executes commands in isolated Docker containers to provide separation from your host system, no security measure is perfect. The container has internet access unless you pass `--network none`, and it gets a copy of the whole repository folder, including files such as `.env`. With `--mount` it sees the folder itself, including any login in `.git/config`. Users should review extracted installation commands before execution, especially from untrusted repositories. NovaSystem cannot guarantee the security or safety of third-party repository code.
 
 ## Table of Contents
 
