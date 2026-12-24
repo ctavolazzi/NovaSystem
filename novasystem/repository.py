@@ -285,6 +285,12 @@ class RepositoryHandler:
             if file_path is None:
                 continue
             identity = os.path.realpath(file_path)
+            root = os.path.join(os.path.realpath(repo_dir), "")
+            if not identity.startswith(root) or ".git" in identity[len(root):].lower().split(os.sep):
+                # A link to one of the user's own files, to /proc/self/environ,
+                # or to .git, where git may keep a login.
+                logger.warning(f"Ignoring {file_path}: it links to .git or out of the repository")
+                continue
             if identity in seen:
                 continue
             seen.add(identity)
