@@ -161,7 +161,7 @@ def install_repository(args: argparse.Namespace) -> int:
         if args.verbose:
             logging.getLogger().setLevel(logging.DEBUG)
 
-        logger.info(f"Installing repository: {args.repository}")
+        logger.info("Installing repository")  # nova.py logs which, without a login
 
         # Initialize Nova
         nova = Nova()

@@ -113,7 +113,8 @@ class Nova:
             A dictionary with the results of the process.
         """
         start_time = time.time()
-        shown_url = _redact_url(repo_url)
+        local_path = os.path.abspath(os.path.expanduser(repo_url))
+        shown_url = repo_url if os.path.isdir(local_path) else _redact_url(repo_url)
         run_id = None
         clone_path = None
         executor = None
@@ -130,10 +131,10 @@ class Nova:
                 clone_path = self.repo_handler.clone_repository(repo_url)
                 repo_path = clone_path
             else:
-                repo_path = os.path.abspath(os.path.expanduser(repo_url))
+                repo_path = local_path
                 if not os.path.isdir(repo_path):
                     raise ValueError(
-                        f"{repo_url} is neither a directory nor a repository URL"
+                        f"{shown_url} is neither a directory nor a repository URL"
                     )
 
             # Auto-detect repository type if requested

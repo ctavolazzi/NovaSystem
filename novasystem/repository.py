@@ -17,6 +17,8 @@ import requests
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+# At debug level GitPython logs git's commands and messages, which may hold a login.
+logging.getLogger("git").setLevel(logging.INFO)
 
 # URL schemes that name a repository to clone rather than a local directory.
 REMOTE_URL_SCHEMES = ("http", "https", "git", "ssh", "git+ssh", "file")
@@ -41,8 +43,13 @@ DOCUMENTATION_FILENAMES = [
 
 
 def _redact_url(url: str) -> str:
-    """Hide credentials embedded in a URL (https://user:token@host/...)."""
-    return re.sub(r"(?<=://)[^/@\s]+@", "***@", url)
+    """
+    Hide the credentials of URLs (https://user:token@host/...) in a text.
+
+    Also those of an address that lacks its https://, at the start of a line
+    or of a quotation. The user name git@ is no secret.
+    """
+    return re.sub(r"(?m)(?:^|(?<=')|(?<=://))(?!git@)[^/\s]+@", "***@", url)
 
 
 class RepositoryHandler:
@@ -174,17 +181,22 @@ class RepositoryHandler:
 
             # Clone the repository. Git must fail rather than wait for a
             # username or password when the repository is private or missing.
-            git.Repo.clone_from(repo_url, target_dir, env={"GIT_TERMINAL_PROMPT": "0"})
+            repo = git.Repo.clone_from(repo_url, target_dir, env={"GIT_TERMINAL_PROMPT": "0"})
+            if repo_url.lower().startswith(("http://", "https://")) and safe_url != repo_url:
+                # Git keeps the login in .git/config, and the clone goes into
+                # the container, where the repository's own commands run.
+                repo.remotes[0].set_url(safe_url.replace("***@", "", 1))
             self.repo_dir = target_dir
 
             logger.info(f"Repository cloned successfully to {target_dir}")
             return target_dir
 
         except git.GitCommandError as e:
-            details = str(e).replace(repo_url, safe_url)
+            # Git's own message may name the URL too, with a token used as user name.
+            details = _redact_url(str(e).replace(repo_url, safe_url))
             error_msg = f"Failed to clone repository {safe_url}: {details}"
             logger.error(error_msg)
-            raise ValueError(error_msg)
+            raise ValueError(error_msg) from None
 
     def validate_github_repository(self, repo_url: str) -> Dict[str, Any]:
         """

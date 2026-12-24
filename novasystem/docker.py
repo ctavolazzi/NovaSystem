@@ -8,6 +8,7 @@ import io
 import os
 import logging
 import posixpath
+import re
 import shlex
 import tarfile
 import tempfile
@@ -54,6 +55,18 @@ if [ -f "$__nova_state/cwd" ]; then cd "$(cat "$__nova_state/cwd")" 2>/dev/null 
 trap '__nova_rc=$?; trap - EXIT; __nova_dir=$PWD; printf "%s\n" "$__nova_dir" > "$__nova_state/cwd" 2>/dev/null; export -p > "$__nova_state/env" 2>/dev/null; exit $__nova_rc' EXIT
 eval "$__nova_command"
 """
+
+
+def _without_login(data: bytes) -> bytes:
+    """
+    Remove logins from a text file of a .git directory.
+
+    Git keeps the login of a URL in its configuration, in that of every
+    submodule and, after "git pull <url>", in the reflog. The commands of the
+    repository run next to these files and could read it.
+    """
+    data = re.sub(rb"(?<=://)[^/\s]+@", b"", data)
+    return re.sub(rb"(?i)\bextraheader[ \t]*=.*", b"", data)
 
 
 class CommandResult:
@@ -436,15 +449,35 @@ CMD ["/bin/bash"]
             ids.append(int(output) if exit_code == 0 and output.isdigit() else 0)
         uid, gid = ids
 
-        def set_owner(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo:
+        cleaned = []
+
+        def prepare(tarinfo: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
             tarinfo.uid, tarinfo.gid = uid, gid
             tarinfo.uname = tarinfo.gname = ""
+            parts = tarinfo.name.split("/")
+            in_git = parts[parts.index(".git"):] if ".git" in parts else []
+            # Object files are named by their hash. The folder says nothing: the
+            # repository may have a submodule or a branch named "objects/...".
+            is_object = "logs" not in in_git and re.fullmatch(r"[0-9a-f]{38,64}", parts[-1])
+            if tarinfo.isreg() and in_git and not is_object:
+                with open(os.path.join(repo_dir, *parts[1:]), "rb") as f:
+                    data = f.read(8000)
+                    if b"\0" in data:
+                        return tarinfo  # binary, such as a pack or the index
+                    data += f.read()
+                content = _without_login(data)
+                if content != data:
+                    tarinfo.size = len(content)
+                    cleaned.append((tarinfo, content))
+                    return None
             return tarinfo
 
         # The archive goes to disk, not memory: repositories can be large.
         with tempfile.TemporaryFile() as archive:
             with tarfile.open(fileobj=archive, mode="w") as tar:
-                tar.add(repo_dir, arcname=posixpath.basename(CONTAINER_REPO_DIR), filter=set_owner)
+                tar.add(repo_dir, arcname=posixpath.basename(CONTAINER_REPO_DIR), filter=prepare)
+                for tarinfo, content in cleaned:
+                    tar.addfile(tarinfo, io.BytesIO(content))
             archive.seek(0)
             container = self.client.containers.get(self.container_id)
             if not container.put_archive(posixpath.dirname(CONTAINER_REPO_DIR), archive):
