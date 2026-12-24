@@ -168,3 +168,9 @@ def test_logins_git_keeps_in_a_local_repository_are_not_copied(make_repo, copied
             assert files[name] == f.read()
     with open(os.path.join(git_dir, "config"), "rb") as f:
         assert TOKEN in f.read()
+
+
+def test_repository_path_that_is_a_link_is_copied(make_repo, copied_files, tmp_path):
+    os.symlink(make_repo({"README.md": INSTALL_DOC}), tmp_path / "link")
+
+    assert "repo/README.md" in copied_files(str(tmp_path / "link"))

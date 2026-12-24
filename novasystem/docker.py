@@ -449,6 +449,8 @@ CMD ["/bin/bash"]
             ids.append(int(output) if exit_code == 0 and output.isdigit() else 0)
         uid, gid = ids
 
+        # A path that is itself a symbolic link would be copied as just that link.
+        repo_dir = os.path.realpath(repo_dir)
         cleaned = []
 
         def prepare(tarinfo: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
