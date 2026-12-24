@@ -6,19 +6,28 @@ This module provides the core functionality for automating repository installati
 
 import os
 import logging
-import tempfile
 import time
-from typing import List, Dict, Any, Optional, Tuple, Union
-from pathlib import Path
-import shutil
-import json
+from typing import Callable, List, Dict, Any, Optional, Set
 
-from .repository import RepositoryHandler
-from .parser import DocumentationParser, Command
+from .repository import RepositoryHandler, _redact_url
+from .parser import DocumentationParser, Command, repository_name_from_url
 from .docker import DockerExecutor, CommandResult
 from .database import DatabaseManager
 
 logger = logging.getLogger(__name__)
+
+# Image used when none is given. NovaSystem builds it from its own Dockerfile
+# the first time it is needed.
+DEFAULT_DOCKER_IMAGE = "novasystem/runner:latest"
+
+# Network for installation containers. Installing dependencies needs one;
+# "none" isolates the container completely.
+DEFAULT_NETWORK_MODE = "bridge"
+
+# Command statuses recorded for commands that did not run.
+STATUS_SKIPPED = "skipped"
+STATUS_NOT_RUN = "not run"
+
 
 class Nova:
     """
@@ -30,189 +39,250 @@ class Nova:
 
     def __init__(self, db_path: Optional[str] = None,
                 docker_image: Optional[str] = None,
-                test_mode: bool = False):
+                test_mode: bool = False,
+                network_mode: str = DEFAULT_NETWORK_MODE):
         """
         Initialize the Nova system.
+
+        Docker is only contacted when a repository is installed, so the
+        commands that read and manage previous runs work without it.
 
         Args:
             db_path: Optional path to the database file.
             docker_image: Optional name for the Docker image to use.
             test_mode: Whether to run in test mode (no actual Docker execution).
+            network_mode: Docker network for installation containers
+                ("bridge", "host" or "none").
         """
         self.repo_handler = RepositoryHandler()
         self.doc_parser = DocumentationParser()
-        self.docker_executor = DockerExecutor(
-            image_name=docker_image or "novasystem/runner:latest",
-            test_mode=test_mode
-        )
         self.db_manager = DatabaseManager(db_path)
+        self.docker_image = docker_image or DEFAULT_DOCKER_IMAGE
+        self.network_mode = network_mode
+        self._docker_executor: Optional[DockerExecutor] = None
 
         self.test_mode = test_mode
         logger.info(f"Nova system initialized (test_mode={test_mode})")
 
+    @property
+    def docker_executor(self) -> DockerExecutor:
+        """The Docker executor, created (and connected to Docker) on first use."""
+        if self._docker_executor is None:
+            self._docker_executor = DockerExecutor(
+                image_name=self.docker_image,
+                network_mode=self.network_mode,
+                test_mode=self.test_mode,
+            )
+        return self._docker_executor
+
+    @docker_executor.setter
+    def docker_executor(self, executor: DockerExecutor) -> None:
+        self._docker_executor = executor
+
     def process_repository(self, repo_url: str,
                           mount_local: bool = False,
-                          detect_type: bool = True) -> Dict[str, Any]:
+                          detect_type: bool = True,
+                          network_mode: Optional[str] = None,
+                          docker_image: Optional[str] = None,
+                          timeout: Optional[int] = None,
+                          progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
         """
         Process a repository to extract installation commands and execute them.
 
+        The repository (cloned from a URL, or a local directory) is copied
+        into a fresh container, and the installation commands of its
+        documentation run there one after another, in the repository's root
+        directory and in the order the documentation gives them. The first
+        command that fails stops the installation.
+
         Args:
-            repo_url: URL of the repository.
-            mount_local: Whether to mount a local repository into Docker.
+            repo_url: URL of the repository, or path to a local repository.
+            mount_local: Bind-mount the repository into the container
+                (read-only) instead of copying it.
             detect_type: Whether to detect the repository type automatically.
+            network_mode: Docker network for this installation, instead of
+                the one Nova was created with.
+            docker_image: Docker image for this installation, instead of the
+                one Nova was created with.
+            timeout: Time limit for each command, in seconds.
+            progress: Called with a line of text as the installation
+                advances (the container starting, each command starting),
+                so that a caller can show what is happening.
 
         Returns:
             A dictionary with the results of the process.
         """
         start_time = time.time()
-        temp_dir = None
+        local_path = os.path.abspath(os.path.expanduser(repo_url))
+        shown_url = repo_url if os.path.isdir(local_path) else _redact_url(repo_url)
         run_id = None
+        clone_path = None
+        executor = None
+        saved_settings = None
 
         try:
             # Record the run in database
-            repo_type = None  # Will be detected later
-            run_id = self.db_manager.create_run(repo_url)
+            run_id = self.db_manager.create_run(shown_url)
 
             # Clone repository
-            logger.info(f"Processing repository: {repo_url}")
-            if repo_url.startswith(("http://", "https://", "git://")):
-                temp_dir = self.repo_handler.clone_repository(repo_url)
-                repo_path = temp_dir
-                is_local = False
+            logger.info(f"Processing repository: {shown_url}")
+            if RepositoryHandler.is_remote_url(repo_url):
+                self._report(progress, f"Cloning {shown_url}...")
+                clone_path = self.repo_handler.clone_repository(repo_url)
+                repo_path = clone_path
             else:
-                # Local repository
-                repo_path = repo_url
-                is_local = True
+                repo_path = local_path
+                if not os.path.isdir(repo_path):
+                    raise ValueError(
+                        f"{shown_url} is neither a directory nor a repository URL"
+                    )
 
             # Auto-detect repository type if requested
+            repo_type = None
             if detect_type:
                 repo_type = self._detect_repository_type(repo_path)
                 if repo_type:
                     logger.info(f"Detected repository type: {repo_type}")
-                    self.db_manager.update_run(run_id, metadata={"repository_type": repo_type})
+                    self.db_manager.update_run(run_id, repository_type=repo_type)
 
-            # Find documentation files
+            # Find documentation files and the commands in them
             doc_files = self.repo_handler.find_documentation_files(repo_path)
             logger.info(f"Found {len(doc_files)} documentation files")
 
-            all_docs_content = []
-            all_commands = []
-
-            # Process each documentation file
+            candidates: List[Command] = []
             for doc_file in doc_files:
                 relative_path = os.path.relpath(doc_file, repo_path)
                 logger.info(f"Processing documentation file: {relative_path}")
 
-                # Read documentation content
-                doc_content = self.repo_handler.read_documentation_content(doc_file)
-                all_docs_content.append(doc_content)
-
-                # Store documentation in database
+                doc_content = self.repo_handler.read_documentation(doc_file)
                 self.db_manager.store_documentation(
                     run_id,
                     relative_path,
                     doc_content,
                     metadata={"file_size": len(doc_content)}
                 )
+                found = self.doc_parser.extract_commands(doc_content, file_path=relative_path)
+                logger.info(f"Found {len(found)} commands in {relative_path}")
+                candidates.extend(found)
 
-                # Extract installation commands
-                commands = self.doc_parser.get_installation_commands(doc_content)
-                if commands:
-                    logger.info(f"Extracted {len(commands)} commands from {relative_path}")
-                    all_commands.extend(commands)
+            commands = self.doc_parser.select_installation_commands(candidates)
+            commands = self.doc_parser.skip_repository_clone(
+                commands, self._repository_names(repo_url, repo_path)
+            )
+            runnable = [cmd for cmd in commands if not cmd.skip_reason]
 
             # If no commands found
-            if not all_commands:
-                logger.warning("No installation commands found in documentation")
-                self.db_manager.update_run(
-                    run_id,
-                    status="completed",
-                    success=False,
-                    summary="No installation commands found in documentation",
-                    end_time=True
-                )
+            if not runnable:
+                if not doc_files:
+                    message = "No documentation files found"
+                else:
+                    message = "No installation commands found in documentation"
+                if commands:
+                    message += f" ({len(commands)} found, all skipped)"
+                logger.warning(message)
+                results = [self._record_not_run(run_id, cmd) for cmd in commands]
+                self._finish_run(run_id, status="completed", success=False, summary=message)
                 return {
                     "success": False,
-                    "message": "No installation commands found in documentation",
+                    "message": message,
                     "run_id": run_id,
-                    "repository": repo_url,
-                    "execution_time": time.time() - start_time
+                    "repository": shown_url,
+                    "repository_type": repo_type,
+                    "execution_time": time.time() - start_time,
+                    "results": results,
                 }
 
-            # Prioritize and deduplicate commands
-            unique_commands = self.doc_parser.deduplicate_commands(all_commands)
-            prioritized_commands = self.doc_parser.prioritize_commands(unique_commands)
-
-            logger.info(f"Prepared {len(prioritized_commands)} unique commands for execution")
-
-            # Check if Docker image exists, create if needed
-            if not self.docker_executor.check_image_exists():
-                logger.info("Docker image not found, creating...")
-                self.docker_executor.create_image()
+            logger.info(f"Prepared {len(runnable)} commands for execution")
 
             # Start Docker container
-            container_id = self.docker_executor.start_container(
-                repo_path if mount_local or is_local else None
-            )
+            executor = self.docker_executor
+            saved_settings = (executor.image_name, executor.network_mode, executor.timeout)
+            if docker_image:
+                executor.image_name = docker_image
+            if network_mode:
+                executor.network_mode = network_mode
+            if timeout:
+                executor.timeout = timeout
+
+            skipped = len(commands) - len(runnable)
+            self._report(progress, f"Found {len(runnable)} installation commands to run"
+                                   + (f" ({skipped} skipped)" if skipped else ""))
+            self._report(progress, f"Starting a container from {executor.image_name} "
+                                   "(building or pulling the image first if needed)...")
+            container_id = executor.start_container(repo_path, mount=mount_local)
+            if not container_id:
+                raise RuntimeError(executor.last_error or "Failed to start Docker container")
             logger.info(f"Started Docker container: {container_id}")
 
             # Execute commands
             results = []
             all_success = True
+            position = 0
 
-            for cmd in prioritized_commands:
+            for cmd in commands:
+                if cmd.skip_reason or not all_success:
+                    # Skipped, or after a failure: recorded, not run.
+                    results.append(self._record_not_run(run_id, cmd))
+                    continue
+
+                position += 1
+                lines = cmd.text.splitlines() or [""]
+                self._report(progress, f"Running command {position} of {len(runnable)}: {lines[0]}"
+                                       + (" ..." if len(lines) > 1 else ""))
+
                 # Log in database before execution
-                self.db_manager.log_command(
+                command_id = self.db_manager.log_command(
                     run_id,
                     cmd.text,
                     command_type=cmd.command_type.value if cmd.command_type else None,
                     priority=cmd.priority,
-                    status="pending"
+                    status="running"
                 )
 
                 # Execute command
                 logger.info(f"Executing command: {cmd.text}")
-                result = self.docker_executor.execute_command(cmd.text)
+                result = executor.execute_command(cmd.text)
+                status = self._command_status(result)
 
                 # Log result in database
-                self.db_manager.log_command(
-                    run_id,
-                    cmd.text,
+                self.db_manager.update_command(
+                    command_id,
                     exit_code=result.exit_code,
                     output=result.output,
                     error=result.error,
                     execution_time=result.execution_time,
-                    status="success" if result.successful else "failed",
-                    command_type=cmd.command_type.value if cmd.command_type else None,
-                    priority=cmd.priority
+                    status=status,
                 )
 
-                # Add to results list
                 results.append({
                     "command": cmd.text,
+                    "status": status,
                     "exit_code": result.exit_code,
                     "output": result.output,
                     "error": result.error,
                     "execution_time": result.execution_time,
-                    "successful": result.successful
+                    "successful": result.successful,
                 })
 
                 # If command failed, stop execution
                 if not result.successful:
                     all_success = False
                     logger.warning(f"Command failed: {cmd.text}, exit code: {result.exit_code}")
-                    break
-
-            # Stop Docker container
-            self.docker_executor.stop_container()
 
             # Generate summary
-            successful_count = sum(1 for r in results if r["successful"])
+            executed = [r for r in results if r["status"] not in (STATUS_SKIPPED, STATUS_NOT_RUN)]
+            successful_count = sum(1 for r in executed if r["successful"])
+            skipped_count = sum(1 for r in results if r["status"] == STATUS_SKIPPED)
+            not_run_count = sum(1 for r in results if r["status"] == STATUS_NOT_RUN)
             summary = (
-                f"Executed {len(results)} commands, "
+                f"Executed {len(executed)} commands, "
                 f"{successful_count} successful, "
-                f"{len(results) - successful_count} failed. "
+                f"{len(executed) - successful_count} failed. "
             )
+            if not_run_count:
+                summary += f"{not_run_count} not run. "
+            if skipped_count:
+                summary += f"{skipped_count} skipped. "
 
             if all_success:
                 summary += "Installation completed successfully."
@@ -220,13 +290,7 @@ class Nova:
                 summary += "Installation failed."
 
             # Update run record
-            self.db_manager.update_run(
-                run_id,
-                status="completed",
-                success=all_success,
-                summary=summary,
-                end_time=True
-            )
+            self._finish_run(run_id, status="completed", success=all_success, summary=summary)
 
             # Prepare result
             execution_time = time.time() - start_time
@@ -234,9 +298,11 @@ class Nova:
                 "success": all_success,
                 "message": summary,
                 "run_id": run_id,
-                "repository": repo_url,
-                "commands_executed": len(results),
+                "repository": shown_url,
+                "repository_type": repo_type,
+                "commands_executed": len(executed),
                 "commands_successful": successful_count,
+                "commands_skipped": skipped_count,
                 "execution_time": execution_time,
                 "results": results
             }
@@ -244,31 +310,107 @@ class Nova:
             logger.info(f"Repository processing completed in {execution_time:.2f} seconds")
             return result
 
-        except Exception as e:
-            logger.exception(f"Error processing repository: {str(e)}")
+        except KeyboardInterrupt:
+            self._finish_run(run_id, status="error", success=False, summary="Interrupted")
+            raise
 
-            # Update run record if created
-            if run_id:
-                self.db_manager.update_run(
-                    run_id,
-                    status="error",
-                    success=False,
-                    summary=f"Error: {str(e)}",
-                    end_time=True
-                )
+        except Exception as e:
+            logger.error(f"Error processing repository: {str(e)}")
+            logger.debug("Details:", exc_info=True)
+            self._finish_run(run_id, status="error", success=False, summary=f"Error: {str(e)}")
 
             return {
                 "success": False,
                 "message": f"Error processing repository: {str(e)}",
                 "run_id": run_id,
-                "repository": repo_url,
+                "repository": shown_url,
                 "execution_time": time.time() - start_time
             }
 
         finally:
-            # Clean up temporary directory if created
-            if temp_dir and os.path.exists(temp_dir):
-                self.repo_handler.cleanup(temp_dir)
+            if executor is not None:
+                if executor.container_id:
+                    executor.stop_container()
+                executor.image_name, executor.network_mode, executor.timeout = saved_settings
+            # Remove the clone, if one was made
+            if clone_path:
+                self.repo_handler.cleanup(clone_path)
+
+    @staticmethod
+    def _report(progress: Optional[Callable[[str], None]], message: str) -> None:
+        """Pass a progress message to the caller's callback, if there is one; never raises."""
+        logger.info(message)
+        if progress is None:
+            return
+        try:
+            progress(message)
+        except Exception as e:
+            logger.debug(f"Progress callback failed: {str(e)}")
+
+    @staticmethod
+    def _command_status(result: CommandResult) -> str:
+        """Status recorded for a command that ran."""
+        if result.successful:
+            return "success"
+        if result.status in ("timeout", "error"):
+            return result.status
+        return "failed"
+
+    def _record_not_run(self, run_id: int, cmd: Command) -> Dict[str, Any]:
+        """Record a command that was skipped or not reached; returns its result entry."""
+        status = STATUS_SKIPPED if cmd.skip_reason else STATUS_NOT_RUN
+        reason = cmd.skip_reason or "an earlier command failed"
+        if cmd.skip_reason:
+            logger.info(f"Skipping command ({cmd.skip_reason}): {cmd.text}")
+        self.db_manager.log_command(
+            run_id,
+            cmd.text,
+            error=reason,
+            status=status,
+            command_type=cmd.command_type.value if cmd.command_type else None,
+            priority=cmd.priority,
+        )
+        return {
+            "command": cmd.text,
+            "status": status,
+            "reason": reason,
+            "exit_code": None,
+            "output": "",
+            "error": "",
+            "execution_time": 0.0,
+            "successful": None,
+        }
+
+    def _finish_run(self, run_id: Optional[int], status: str, success: bool, summary: str) -> None:
+        """Record the outcome of a run; never raises."""
+        if not run_id:
+            return
+        try:
+            self.db_manager.update_run(
+                run_id,
+                status=status,
+                success=success,
+                summary=summary,
+                end_time=True
+            )
+        except Exception as e:
+            logger.error(f"Could not record the outcome of run {run_id}: {str(e)}")
+
+    @staticmethod
+    def _repository_names(repo_url: str, repo_path: str) -> Set[str]:
+        """Names the documentation may use for the repository being installed."""
+        names = set()
+        if RepositoryHandler.is_remote_url(repo_url):
+            names.add(repository_name_from_url(repo_url))
+        else:
+            names.add(os.path.basename(os.path.normpath(repo_path)))
+            try:
+                import git
+                for remote in git.Repo(repo_path).remotes:
+                    names.add(repository_name_from_url(remote.url))
+            except Exception:
+                pass    # not a Git repository, or no remotes
+        return {name for name in names if name}
 
     def _detect_repository_type(self, repo_path: str) -> Optional[str]:
         """
@@ -309,9 +451,12 @@ class Nova:
         if os.path.exists(os.path.join(repo_path, "composer.json")):
             return "php"
 
-        # Check for .NET
-        if any(os.path.exists(os.path.join(repo_path, f)) for f in
-               ["*.csproj", "*.fsproj", "*.vbproj"]):
+        # Check for .NET (project files have the project's name)
+        try:
+            entries = os.listdir(repo_path)
+        except OSError:
+            entries = []
+        if any(entry.endswith((".csproj", ".fsproj", ".vbproj", ".sln")) for entry in entries):
             return "dotnet"
 
         # Check for Docker
@@ -390,10 +535,15 @@ class Nova:
         """
         Close all resources.
         """
-        self.db_manager.close()
+        db_manager = getattr(self, "db_manager", None)
+        if db_manager is not None:
+            db_manager.close()
 
     def __del__(self) -> None:
         """
         Ensure resources are closed when the object is destroyed.
         """
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass

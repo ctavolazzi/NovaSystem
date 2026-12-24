@@ -143,7 +143,8 @@ class DatabaseManager:
 
     def update_run(self, run_id: int, status: Optional[str] = None,
                   success: Optional[bool] = None, summary: Optional[str] = None,
-                  end_time: bool = False) -> bool:
+                  end_time: bool = False, repository_type: Optional[str] = None,
+                  metadata: Optional[Dict[str, Any]] = None) -> bool:
         """
         Update a run record.
 
@@ -153,6 +154,8 @@ class DatabaseManager:
             success: Whether the run was successful.
             summary: Summary of the run results.
             end_time: Whether to update the end_time to now.
+            repository_type: Detected type of the repository (e.g., python).
+            metadata: Additional metadata; replaces the stored metadata.
 
         Returns:
             True if the update was successful, False otherwise.
@@ -170,7 +173,7 @@ class DatabaseManager:
 
             if success is not None:
                 query_parts.append("success = ?")
-                params.append(success)
+                params.append(bool(success))
 
             if summary is not None:
                 query_parts.append("summary = ?")
@@ -179,6 +182,14 @@ class DatabaseManager:
             if end_time:
                 query_parts.append("end_time = ?")
                 params.append(datetime.now().isoformat())
+
+            if repository_type is not None:
+                query_parts.append("repository_type = ?")
+                params.append(repository_type)
+
+            if metadata is not None:
+                query_parts.append("metadata = ?")
+                params.append(json.dumps(metadata))
 
             if not query_parts:
                 logger.warning("No fields to update in run record")
@@ -241,6 +252,60 @@ class DatabaseManager:
             logger.error(f"Error logging command: {str(e)}")
             raise ValueError(f"Database error: {str(e)}")
 
+    def update_command(self, command_id: int, exit_code: Optional[int] = None,
+                      output: Optional[str] = None, error: Optional[str] = None,
+                      execution_time: Optional[float] = None,
+                      status: Optional[str] = None) -> bool:
+        """
+        Update a command record created by log_command.
+
+        This lets a caller record a command before it runs (for example with
+        status "pending") and fill in the outcome afterwards, instead of
+        logging the same command twice.
+
+        Args:
+            command_id: ID of the command record, as returned by log_command.
+            exit_code: Exit code of the command.
+            output: Standard output from the command.
+            error: Standard error from the command.
+            execution_time: Time taken to execute the command (in seconds).
+            status: New status of the execution.
+
+        Returns:
+            True if the record was updated, False otherwise.
+        """
+        fields = {
+            "exit_code": exit_code,
+            "output": output,
+            "error": error,
+            "execution_time": execution_time,
+            "status": status,
+        }
+        query_parts = [f"{name} = ?" for name, value in fields.items() if value is not None]
+        params = [value for value in fields.values() if value is not None]
+
+        if not query_parts:
+            logger.warning("No fields to update in command record")
+            return False
+
+        try:
+            cursor = self.connection.cursor()
+
+            query = f"UPDATE commands SET {', '.join(query_parts)} WHERE id = ?"
+            params.append(command_id)
+
+            cursor.execute(query, params)
+            self.connection.commit()
+
+            updated = cursor.rowcount > 0
+            if not updated:
+                logger.warning(f"Command record {command_id} not found or not updated")
+
+            return updated
+        except sqlite3.Error as e:
+            logger.error(f"Error updating command record: {str(e)}")
+            return False
+
     def store_documentation(self, run_id: int, file_path: str, content: str,
                           metadata: Optional[Dict[str, Any]] = None) -> int:
         """
@@ -274,6 +339,30 @@ class DatabaseManager:
             logger.error(f"Error storing documentation: {str(e)}")
             raise ValueError(f"Database error: {str(e)}")
 
+    @staticmethod
+    def _row_to_run(row: sqlite3.Row) -> Dict[str, Any]:
+        """
+        Convert a row of the runs table to a dictionary.
+
+        SQLite has no boolean type, so the success flag comes back as 0/1.
+        It is converted to False/True (None while the run has no outcome) so
+        callers can tell a failed run from an unfinished one.
+        """
+        run_data = dict(row)
+
+        if run_data.get("success") is not None:
+            run_data["success"] = bool(run_data["success"])
+
+        # Parse metadata JSON
+        if run_data.get("metadata"):
+            try:
+                run_data["metadata"] = json.loads(run_data["metadata"])
+            except json.JSONDecodeError:
+                logger.warning(f"Invalid metadata JSON for run {run_data.get('id')}")
+                run_data["metadata"] = {}
+
+        return run_data
+
     def get_run(self, run_id: int) -> Optional[Dict[str, Any]]:
         """
         Get details of a run.
@@ -294,17 +383,7 @@ class DatabaseManager:
                 logger.warning(f"Run {run_id} not found")
                 return None
 
-            run_data = dict(row)
-
-            # Parse metadata JSON
-            if run_data.get("metadata"):
-                try:
-                    run_data["metadata"] = json.loads(run_data["metadata"])
-                except json.JSONDecodeError:
-                    logger.warning(f"Invalid metadata JSON for run {run_id}")
-                    run_data["metadata"] = {}
-
-            return run_data
+            return self._row_to_run(row)
         except sqlite3.Error as e:
             logger.error(f"Error getting run: {str(e)}")
             return None
@@ -343,11 +422,11 @@ class DatabaseManager:
         try:
             cursor = self.connection.cursor()
 
-            cursor.execute("SELECT * FROM documentation WHERE run_id = ?", (run_id,))
+            cursor.execute("SELECT * FROM documentation WHERE run_id = ? ORDER BY id", (run_id,))
             rows = cursor.fetchall()
 
             docs = []
-            for row in dict(row):
+            for row in rows:
                 doc_data = dict(row)
 
                 # Parse metadata JSON
@@ -398,27 +477,13 @@ class DatabaseManager:
             if where_clauses:
                 query += f" WHERE {' AND '.join(where_clauses)}"
 
-            query += " ORDER BY start_time DESC LIMIT ? OFFSET ?"
+            query += " ORDER BY start_time DESC, id DESC LIMIT ? OFFSET ?"
             params.extend([limit, offset])
 
             cursor.execute(query, params)
             rows = cursor.fetchall()
 
-            runs = []
-            for row in rows:
-                run_data = dict(row)
-
-                # Parse metadata JSON
-                if run_data.get("metadata"):
-                    try:
-                        run_data["metadata"] = json.loads(run_data["metadata"])
-                    except json.JSONDecodeError:
-                        logger.warning(f"Invalid metadata JSON for run {run_data['id']}")
-                        run_data["metadata"] = {}
-
-                runs.append(run_data)
-
-            return runs
+            return [self._row_to_run(row) for row in rows]
         except sqlite3.Error as e:
             logger.error(f"Error listing runs: {str(e)}")
             return []
@@ -481,12 +546,18 @@ class DatabaseManager:
         """
         Close the database connection.
         """
-        if self.connection:
-            self.connection.close()
+        connection = getattr(self, "connection", None)
+        if connection:
+            connection.close()
+            self.connection = None
             logger.info("Database connection closed")
 
     def __del__(self) -> None:
         """
         Ensure database connection is closed when object is destroyed.
         """
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            # Never raise from a finaliser (the interpreter may be shutting down).
+            pass

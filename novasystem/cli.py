@@ -17,15 +17,60 @@ from .nova import Nova
 from .version import __version__
 
 # Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(os.path.expanduser("~/.novasystem.log"))
-    ]
-)
+def configure_logging(verbose: bool = False) -> None:
+    """
+    Log to ~/.novasystem.log, and show warnings and errors on the console.
+
+    With verbose, the console shows every message, as the log file does.
+    Called by main(), so that importing this module configures nothing. Does
+    nothing if logging is already configured; without a writable home
+    directory, logs go to the console only.
+    """
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    console = logging.StreamHandler()
+    console.setLevel(logging.DEBUG if verbose else logging.WARNING)
+    console.setFormatter(logging.Formatter(
+        '%(asctime)s - %(name)s - %(levelname)s - %(message)s' if verbose else '%(levelname)s: %(message)s'
+    ))
+    handlers: List[logging.Handler] = [console]
+    try:
+        log_file = logging.FileHandler(os.path.expanduser("~/.novasystem.log"))
+        log_file.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+        handlers.append(log_file)
+    except OSError:
+        pass
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    for handler in handlers:
+        root.addHandler(handler)
+
+
 logger = logging.getLogger(__name__)
+
+
+def _positive_int(value: str) -> int:
+    """Argument type for a number of seconds."""
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number, not {value}")
+    return number
+
+
+def _print_lines(label: str, text: str, last: bool = False, count: int = 1) -> None:
+    """Print the first (or last) lines of command output under a label."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return
+    shown = lines[-count:] if last else lines[:count]
+    padding = " " * (len(label) + 5)
+    print(f"   {label}: {shown[0]}")
+    for line in shown[1:]:
+        print(f"{padding}{line}")
+    hidden = len(lines) - len(shown)
+    if hidden:
+        where = "earlier" if last else "more"
+        print(f"{padding}(+ {hidden} {where} lines)")
 
 def configure_parser() -> argparse.ArgumentParser:
     """
@@ -59,11 +104,19 @@ def configure_parser() -> argparse.ArgumentParser:
     install_parser = subparsers.add_parser('install', help='Install a repository')
     install_parser.add_argument('repository', help='URL or path to the repository')
     install_parser.add_argument('--mount', '-m', action='store_true',
-                              help='Mount local directory when running in Docker')
+                              help='Mount the repository read-only instead of copying it into the container')
     install_parser.add_argument('--no-detect', action='store_true',
                               help='Disable automatic repository type detection')
     install_parser.add_argument('--output', '-o', choices=['text', 'json'], default='text',
                               help='Output format (default: text)')
+    install_parser.add_argument('--network', choices=['bridge', 'host', 'none'],
+                              help='Docker network for the installation (default: bridge; '
+                                   '"none" also blocks downloading dependencies)')
+    install_parser.add_argument('--image', metavar='IMAGE',
+                              help='Docker image to install in (default: a NovaSystem image with '
+                                   'Python, Node.js, Git and build tools, built on first use)')
+    install_parser.add_argument('--timeout', type=_positive_int, metavar='SECONDS',
+                              help='Time limit for each command (default: 300)')
 
     # List runs command
     list_parser = subparsers.add_parser('list-runs', help='List previous runs')
@@ -108,7 +161,7 @@ def install_repository(args: argparse.Namespace) -> int:
         if args.verbose:
             logging.getLogger().setLevel(logging.DEBUG)
 
-        logger.info(f"Installing repository: {args.repository}")
+        logger.info("Installing repository")  # nova.py logs which, without a login
 
         # Initialize Nova
         nova = Nova()
@@ -117,7 +170,12 @@ def install_repository(args: argparse.Namespace) -> int:
         result = nova.process_repository(
             args.repository,
             mount_local=args.mount,
-            detect_type=not args.no_detect
+            detect_type=not args.no_detect,
+            network_mode=args.network,
+            docker_image=args.image,
+            timeout=args.timeout,
+            # On stderr, so that --output json still prints only JSON.
+            progress=lambda message: print(message, file=sys.stderr, flush=True),
         )
 
         # Output result
@@ -133,28 +191,34 @@ def install_repository(args: argparse.Namespace) -> int:
             if 'commands_executed' in result:
                 print(f"Commands Executed: {result['commands_executed']}")
                 print(f"Commands Successful: {result['commands_successful']}")
+                if result.get('commands_skipped'):
+                    print(f"Commands Skipped: {result['commands_skipped']}")
 
             print(f"Execution Time: {result['execution_time']:.2f} seconds")
 
             if 'results' in result and result['results']:
                 print("\nCommand Execution Details:")
                 for i, cmd_result in enumerate(result['results'], 1):
-                    print(f"\n{i}. Command: {cmd_result['command']}")
-                    print(f"   Status: {'Success' if cmd_result['successful'] else 'Failed'}")
+                    command_text = cmd_result['command'].replace("\n", "\n   ")
+                    print(f"\n{i}. Command: {command_text}")
+                    status = cmd_result.get('status')
+                    if status in ('skipped', 'not run'):
+                        print(f"   Status: {status.capitalize()} ({cmd_result.get('reason')})")
+                        continue
+                    if status == 'timeout':
+                        print("   Status: Timed out")
+                    else:
+                        print(f"   Status: {'Success' if cmd_result['successful'] else 'Failed'}")
                     print(f"   Exit Code: {cmd_result['exit_code']}")
                     print(f"   Execution Time: {cmd_result['execution_time']:.2f} seconds")
 
-                    if cmd_result['output']:
-                        output_lines = cmd_result['output'].splitlines()
-                        print(f"   Output: {output_lines[0]}")
-                        if len(output_lines) > 1:
-                            print(f"           (+ {len(output_lines)-1} more lines)")
-
-                    if cmd_result['error']:
-                        error_lines = cmd_result['error'].splitlines()
-                        print(f"   Error: {error_lines[0]}")
-                        if len(error_lines) > 1:
-                            print(f"          (+ {len(error_lines)-1} more lines)")
+                    if cmd_result['successful']:
+                        _print_lines("Output", cmd_result['output'] or "")
+                        _print_lines("Error", cmd_result['error'] or "")
+                    else:
+                        # The end of a failed command's output says why it failed.
+                        _print_lines("Output", cmd_result['output'] or "", last=True, count=3)
+                        _print_lines("Error", cmd_result['error'] or "", last=True, count=10)
 
         return 0 if result['success'] else 1
 
@@ -198,7 +262,8 @@ def list_runs(args: argparse.Namespace) -> int:
             print(f"Found {len(runs)} runs")
 
             if runs:
-                print("\nID  | Repository                  | Status    | Success | Date")
+                # Same column widths as the rows below.
+                print(f"\n{'ID':<4} | {'Repository':<30} | {'Status':<9} | {'Success':<7} | Date")
                 print("-"*80)
 
                 for run in runs:
@@ -305,7 +370,9 @@ def show_run(args: argparse.Namespace) -> int:
                             if len(output_lines) > 1:
                                 print(f"           (+ {len(output_lines)-1} more lines)")
 
-                    if cmd.get('error'):
+                    if cmd.get('error') and status in ('skipped', 'not run'):
+                        print(f"   Reason: {cmd['error']}")
+                    elif cmd.get('error'):
                         error_lines = cmd['error'].splitlines()
                         if error_lines:
                             print(f"   Error: {error_lines[0]}")
@@ -403,6 +470,8 @@ def main(args: Optional[List[str]] = None) -> int:
     """
     parser = configure_parser()
     parsed_args = parser.parse_args(args)
+
+    configure_logging(parsed_args.verbose)
 
     if not parsed_args.command:
         parser.print_help()

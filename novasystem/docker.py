@@ -4,20 +4,70 @@ Docker Execution Environment for NovaSystem.
 This module provides functionality for running commands in isolated Docker containers.
 """
 
+import io
 import os
 import logging
+import posixpath
+import re
+import shlex
+import tarfile
 import tempfile
+import threading
 import time
-import json
 from typing import List, Dict, Any, Optional, Tuple, Union
-import shutil
 import docker
-from docker.errors import DockerException, ImageNotFound, ContainerError
-import subprocess
+from docker.errors import DockerException, ImageNotFound, NotFound
 
 from .parser import Command, CommandType
 
 logger = logging.getLogger(__name__)
+
+# Working directory of the container, and where the repository is placed in it.
+CONTAINER_WORKDIR = "/app"
+CONTAINER_REPO_DIR = "/app/repo"
+
+# Directory inside the container that carries shell state (working directory
+# and exported variables) from one command to the next.
+CONTAINER_STATE_DIR = "/tmp/.novasystem"
+
+# Upper bound on the output kept per stream of a command, in bytes.
+MAX_OUTPUT_BYTES = 1024 * 1024
+
+# Keeps the container alive until it is stopped. Unlike "tail -f /dev/null",
+# this reacts to SIGTERM, so stopping the container does not take ten seconds.
+_KEEPALIVE_COMMAND = [
+    "/bin/sh",
+    "-c",
+    "trap 'exit 0' TERM INT; while :; do sleep 86400 & wait $!; done",
+]
+
+# Runs one command through a shell. Docker starts every command as a separate
+# process, so the working directory and exported variables of the previous
+# command are restored first and saved again when the command ends; "cd",
+# "export" and "source venv/bin/activate" therefore carry over to the commands
+# that follow, as they would in a terminal.
+# Arguments: $1 = state directory, $2 = the command.
+_COMMAND_WRAPPER = r"""
+__nova_state="$1"
+__nova_command="$2"
+if [ -f "$__nova_state/env" ]; then . "$__nova_state/env" 2>/dev/null; fi
+if [ -f "$__nova_state/cwd" ]; then cd "$(cat "$__nova_state/cwd")" 2>/dev/null || true; fi
+trap '__nova_rc=$?; trap - EXIT; __nova_dir=$PWD; printf "%s\n" "$__nova_dir" > "$__nova_state/cwd" 2>/dev/null; export -p > "$__nova_state/env" 2>/dev/null; exit $__nova_rc' EXIT
+eval "$__nova_command"
+"""
+
+
+def _without_login(data: bytes) -> bytes:
+    """
+    Remove logins from a text file of a .git directory.
+
+    Git keeps the login of a URL in its configuration, in that of every
+    submodule and, after "git pull <url>", in the reflog. The commands of the
+    repository run next to these files and could read it.
+    """
+    data = re.sub(rb"(?<=://)[^/\s]+@", b"", data)
+    return re.sub(rb"(?i)\bextraheader[ \t]*=.*", b"", data)
+
 
 class CommandResult:
     """Result of a command execution."""
@@ -53,6 +103,11 @@ class CommandResult:
         """Check if the command execution was successful."""
         return self.exit_code == 0 and self.status == "completed"
 
+    @property
+    def successful(self) -> bool:
+        """Whether the command execution was successful."""
+        return self.is_success()
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert result to dictionary representation."""
         return {
@@ -69,6 +124,71 @@ class CommandResult:
         """String representation of the command result."""
         status_str = "Success" if self.is_success() else f"Failed (exit code: {self.exit_code})"
         return f"Command '{self.command}': {status_str}"
+
+
+class _BoundedOutput:
+    """
+    Collects the output of a command without growing beyond a limit.
+
+    The beginning and the end of the output are kept, because the first lines
+    say what ran and the last lines say why it failed.
+    """
+
+    def __init__(self, limit: int = MAX_OUTPUT_BYTES):
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._head_limit = limit // 4
+        self._tail_limit = limit - self._head_limit
+        self._omitted = 0
+        # Written by the thread that reads the stream, read by the caller.
+        self._lock = threading.Lock()
+
+    def write(self, data: bytes) -> None:
+        """Append a chunk of output."""
+        with self._lock:
+            room = self._head_limit - len(self._head)
+            if room > 0:
+                self._head += data[:room]
+                data = data[room:]
+            if data:
+                self._tail += data
+                overflow = len(self._tail) - self._tail_limit
+                if overflow > 0:
+                    del self._tail[:overflow]
+                    self._omitted += overflow
+
+    def text(self) -> str:
+        """Return the collected output as text."""
+        with self._lock:
+            head = bytes(self._head)
+            tail = bytes(self._tail)
+            omitted = self._omitted
+        if not omitted:
+            return (head + tail).decode("utf-8", errors="replace")
+        return (
+            head.decode("utf-8", errors="replace")
+            + f"\n[... {omitted} bytes of output omitted ...]\n"
+            + tail.decode("utf-8", errors="replace")
+        )
+
+
+def _close_stream(stream: Any) -> None:
+    """
+    Close the output stream of a command and its HTTP response.
+
+    Closing the socket also ends the thread reading from it, when a process
+    the command left in the background still holds the output open. Left to
+    the garbage collector, the response is closed at interpreter exit after
+    its socket, and Python prints an "Exception ignored" traceback.
+    """
+    response = getattr(stream, "_response", None)
+    for close in (getattr(stream, "close", None), getattr(response, "close", None)):
+        if close is None:
+            continue
+        try:
+            close()
+        except Exception as e:
+            logger.debug(f"Error closing a command's output stream: {str(e)}")
 
 
 class DockerExecutor:
@@ -105,6 +225,10 @@ class DockerExecutor:
         self.client = None
         self.container = None
         self.container_id = None
+        # Why the last image build or container start failed, if it did.
+        self.last_error: Optional[str] = None
+        # Shell used to run commands in the current container.
+        self._shell = "/bin/sh"
 
         if not test_mode:
             try:
@@ -142,10 +266,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
 
 # Set up environment
 ENV PYTHONUNBUFFERED=1
-ENV PATH="/root/.local/bin:${PATH}"
 
-# Create a non-root user
-RUN groupadd -r novauser && useradd --no-log-init -r -g novauser novauser
+# Create a non-root user with a home directory (npm, pip and git write there)
+RUN groupadd -r novauser && useradd --no-log-init -r -m -g novauser novauser
 
 # Create work directory
 RUN mkdir -p /app && chown novauser:novauser /app
@@ -177,7 +300,32 @@ CMD ["/bin/bash"]
                 return True
             except DockerException as e:
                 logger.error(f"Failed to build Docker image: {str(e)}")
+                self.last_error = f"Failed to build Docker image {self.image_name}: {str(e)}"
                 return False
+
+    def _builds_own_image(self) -> bool:
+        """Whether the image is NovaSystem's own, built from the Dockerfile above, rather than pulled."""
+        return self.image_name.startswith("novasystem")
+
+    def pull_image(self) -> bool:
+        """
+        Pull the Docker image from its registry.
+
+        Returns:
+            True if the image was pulled, False otherwise (see last_error).
+        """
+        if self.test_mode:
+            return True
+
+        try:
+            logger.info(f"Pulling Docker image {self.image_name}...")
+            self.client.images.pull(self.image_name)
+            logger.info(f"Docker image {self.image_name} pulled successfully")
+            return True
+        except DockerException as e:
+            logger.error(f"Failed to pull Docker image: {str(e)}")
+            self.last_error = f"Failed to pull Docker image {self.image_name}: {str(e)}"
+            return False
 
     def check_image_exists(self) -> bool:
         """
@@ -198,32 +346,45 @@ CMD ["/bin/bash"]
             logger.error(f"Error checking Docker image: {str(e)}")
             return False
 
-    def start_container(self, repo_dir: Optional[str] = None) -> Optional[str]:
+    def start_container(self, repo_dir: Optional[str] = None, mount: bool = False) -> Optional[str]:
         """
         Start a Docker container for executing commands.
 
+        The repository is made available at /app/repo, which is where commands
+        start. By default it is copied into the container, so commands can
+        build in it without touching the files on the host.
+
         Args:
-            repo_dir: Path to the repository directory to mount in the container.
+            repo_dir: Path to the repository directory to provide in the container.
+            mount: Bind-mount the repository read-only instead of copying it.
 
         Returns:
-            Container ID if successful, None otherwise.
+            Container ID if successful, None otherwise (see last_error).
         """
         if self.test_mode:
             self.container_id = "test-container-id"
             return self.container_id
 
+        self.last_error = None
+
         if not self.check_image_exists():
             logger.warning(f"Docker image {self.image_name} not found.")
-            success = self.create_image()
+            # NovaSystem's own image is built; any other image is pulled, never
+            # replaced by a build of NovaSystem's Dockerfile under its name.
+            success = self.create_image() if self._builds_own_image() else self.pull_image()
             if not success:
                 logger.error("Failed to create Docker image")
+                if not self.last_error:
+                    self.last_error = f"Failed to create Docker image {self.image_name}"
                 return None
+
+        has_repo = bool(repo_dir and os.path.isdir(repo_dir))
 
         # Prepare volumes to mount
         volumes = {}
-        if repo_dir and os.path.exists(repo_dir):
+        if has_repo and mount:
             # Mount the repository directory as read-only
-            volumes[repo_dir] = {"bind": "/app/repo", "mode": "ro"}
+            volumes[os.path.abspath(repo_dir)] = {"bind": CONTAINER_REPO_DIR, "mode": "ro"}
 
         try:
             # Create and start the container
@@ -234,20 +395,117 @@ CMD ["/bin/bash"]
                 mem_limit=self.memory_limit,
                 cpu_quota=int(100000 * self.cpu_limit),
                 network_mode=self.network_mode,
-                working_dir="/app",
-                command="tail -f /dev/null",  # Keep container running
+                working_dir=CONTAINER_WORKDIR,
+                command=_KEEPALIVE_COMMAND,  # Keep container running
                 remove=True,  # Automatically remove container when stopped
             )
             self.container_id = self.container.id
             logger.info(f"Started Docker container {self.container_id}")
+
+            self._shell = self._detect_shell()
+
+            start_dir = CONTAINER_WORKDIR
+            if has_repo:
+                if not mount:
+                    self._copy_repository(repo_dir)
+                start_dir = CONTAINER_REPO_DIR
+            self._init_state(start_dir)
+
             return self.container_id
-        except DockerException as e:
+        except (DockerException, OSError, tarfile.TarError) as e:
             logger.error(f"Failed to start Docker container: {str(e)}")
+            self.last_error = f"Failed to start Docker container: {str(e)}"
+            self._discard_container()
             return None
+
+    def _exec(self, cmd: List[str]) -> Tuple[Optional[int], str]:
+        """Run a short helper command in the container; returns (exit code, output)."""
+        result = self.client.containers.get(self.container_id).exec_run(cmd, demux=True)
+        stdout = (result.output[0] if result.output else None) or b""
+        return result.exit_code, stdout.decode("utf-8", errors="replace").strip()
+
+    def _detect_shell(self) -> str:
+        """Pick the shell for commands: bash where the image has it, sh otherwise."""
+        exit_code, output = self._exec(["/bin/sh", "-c", "command -v bash"])
+        if exit_code == 0 and output.startswith("/"):
+            return output.splitlines()[0]
+        return "/bin/sh"
+
+    def _init_state(self, start_dir: str) -> None:
+        """Record the directory in which the first command starts."""
+        exit_code, _ = self._exec([
+            "/bin/sh", "-c",
+            'mkdir -p "$1" && printf "%s\\n" "$2" > "$1/cwd"',
+            "sh", CONTAINER_STATE_DIR, start_dir,
+        ])
+        if exit_code != 0:
+            logger.warning("Could not initialize shell state; commands start in the default directory")
+
+    def _copy_repository(self, repo_dir: str) -> None:
+        """Copy the repository into the container, owned by the container's user."""
+        ids = []
+        for flag in ("-u", "-g"):
+            exit_code, output = self._exec(["id", flag])
+            ids.append(int(output) if exit_code == 0 and output.isdigit() else 0)
+        uid, gid = ids
+
+        # A path that is itself a symbolic link would be copied as just that link.
+        repo_dir = os.path.realpath(repo_dir)
+        cleaned = []
+
+        def prepare(tarinfo: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+            tarinfo.uid, tarinfo.gid = uid, gid
+            tarinfo.uname = tarinfo.gname = ""
+            parts = tarinfo.name.split("/")
+            in_git = parts[parts.index(".git"):] if ".git" in parts else []
+            # Object files are named by their hash. The folder says nothing: the
+            # repository may have a submodule or a branch named "objects/...".
+            is_object = "logs" not in in_git and re.fullmatch(r"[0-9a-f]{38,64}", parts[-1])
+            if tarinfo.isreg() and in_git and not is_object:
+                with open(os.path.join(repo_dir, *parts[1:]), "rb") as f:
+                    data = f.read(8000)
+                    if b"\0" in data:
+                        return tarinfo  # binary, such as a pack or the index
+                    data += f.read()
+                content = _without_login(data)
+                if content != data:
+                    tarinfo.size = len(content)
+                    cleaned.append((tarinfo, content))
+                    return None
+            return tarinfo
+
+        # The archive goes to disk, not memory: repositories can be large.
+        with tempfile.TemporaryFile() as archive:
+            with tarfile.open(fileobj=archive, mode="w") as tar:
+                tar.add(repo_dir, arcname=posixpath.basename(CONTAINER_REPO_DIR), filter=prepare)
+                for tarinfo, content in cleaned:
+                    tar.addfile(tarinfo, io.BytesIO(content))
+            archive.seek(0)
+            container = self.client.containers.get(self.container_id)
+            if not container.put_archive(posixpath.dirname(CONTAINER_REPO_DIR), archive):
+                raise DockerException("Docker did not accept the repository archive")
+
+        logger.info(f"Copied repository {repo_dir} to {CONTAINER_REPO_DIR} in the container")
+
+    def _discard_container(self) -> None:
+        """Remove the current container, whatever state it is in."""
+        container_id, self.container_id, self.container = self.container_id, None, None
+        if not container_id or self.client is None:
+            return
+        try:
+            self.client.containers.get(container_id).remove(force=True)
+        except DockerException:
+            # Already gone (containers are started with automatic removal).
+            pass
 
     def execute_command(self, command: Union[str, Command], timeout: Optional[int] = None) -> CommandResult:
         """
         Execute a command in the Docker container.
+
+        The command runs through a shell, in the directory and with the
+        exported variables the previous command left behind. A command that
+        exceeds the timeout is stopped by terminating the container, so no
+        further command can run in it.
 
         Args:
             command: Command to execute.
@@ -300,78 +558,107 @@ CMD ["/bin/bash"]
                 status="error"
             )
 
-        # Get the container by ID
-        try:
-            container = self.client.containers.get(self.container_id)
-        except DockerException as e:
-            error_msg = f"Failed to get Docker container: {str(e)}"
-            logger.error(error_msg)
-            return CommandResult(
-                command=command_str,
-                exit_code=-1,
-                output="",
-                error=error_msg,
-                execution_time=0,
-                status="error"
-            )
-
         # Execute the command
         start_time = time.time()
         timeout_value = timeout or self.timeout
+        stdout = _BoundedOutput()
+        stderr = _BoundedOutput()
+
+        stream_errors: List[str] = []
+
+        def drain(stream) -> None:
+            try:
+                for out_chunk, err_chunk in stream:
+                    if out_chunk:
+                        stdout.write(out_chunk)
+                    if err_chunk:
+                        stderr.write(err_chunk)
+            except Exception as e:
+                # The stream breaks when the container is terminated.
+                stream_errors.append(str(e))
+                logger.debug(f"Output stream of '{command_str}' ended: {str(e)}")
+
+        stream = None
         try:
-            exec_result = container.exec_run(command_str, tty=True, demux=True, timeout=timeout_value)
-            execution_time = time.time() - start_time
+            api = self.client.api
+            exec_id = api.exec_create(
+                self.container_id,
+                [self._shell, "-c", _COMMAND_WRAPPER, self._shell, CONTAINER_STATE_DIR, command_str],
+                stdout=True,
+                stderr=True,
+                stdin=False,
+                tty=False,
+            )["Id"]
+            stream = api.exec_start(exec_id, stream=True, demux=True)
+            reader = threading.Thread(target=drain, args=(stream,), daemon=True)
+            reader.start()
 
-            stdout = exec_result.output[0] or b""
-            stderr = exec_result.output[1] or b""
+            # Wait for the command itself rather than for the end of its
+            # output: a process it leaves in the background keeps the output
+            # open long after the command has returned.
+            deadline = start_time + timeout_value
+            exit_code = None
+            timed_out = False
+            poll_interval = 0.05
+            while True:
+                reader.join(poll_interval)
+                state = api.exec_inspect(exec_id)
+                if not state.get("Running") and state.get("ExitCode") is not None:
+                    exit_code = state["ExitCode"]
+                    break
+                if time.time() >= deadline:
+                    timed_out = True
+                    break
+                if not reader.is_alive():
+                    if stream_errors and not state.get("Running"):
+                        # The command never started; do not wait for the timeout.
+                        raise DockerException(stream_errors[0])
+                    time.sleep(poll_interval)
+                poll_interval = min(poll_interval * 2, 0.5)
 
-            # Decode output
-            stdout_str = stdout.decode("utf-8", errors="replace")
-            stderr_str = stderr.decode("utf-8", errors="replace")
-
-            logger.info(f"Command '{command_str}' executed with exit code {exec_result.exit_code}")
-
-            return CommandResult(
-                command=command_str,
-                exit_code=exec_result.exit_code,
-                output=stdout_str,
-                error=stderr_str,
-                execution_time=execution_time,
-                status="completed"
-            )
-        except ContainerError as e:
-            execution_time = time.time() - start_time
-            logger.error(f"Container error executing command: {str(e)}")
-            return CommandResult(
-                command=command_str,
-                exit_code=e.exit_status,
-                output="",
-                error=str(e),
-                execution_time=execution_time,
-                status="error"
-            )
-        except Exception as e:
-            execution_time = time.time() - start_time
-            if "timeout" in str(e).lower():
+            if timed_out:
                 logger.warning(f"Command execution timed out after {timeout_value} seconds: {command_str}")
+                # Docker cannot stop a single command, so the container goes.
+                self._discard_container()
+                reader.join(5)
+                execution_time = time.time() - start_time
                 return CommandResult(
                     command=command_str,
                     exit_code=-1,
-                    output="",
+                    output=stdout.text(),
                     error=f"Command execution timed out after {timeout_value} seconds",
                     execution_time=execution_time,
                     status="timeout"
                 )
-            else:
-                logger.error(f"Error executing command: {str(e)}")
-                return CommandResult(
-                    command=command_str,
-                    exit_code=-1,
-                    output="",
-                    error=str(e),
-                    execution_time=execution_time,
-                    status="error"
-                )
+
+            # Give output that is still in transit a moment to arrive.
+            reader.join(2)
+            execution_time = time.time() - start_time
+
+            logger.info(f"Command '{command_str}' executed with exit code {exit_code}")
+
+            return CommandResult(
+                command=command_str,
+                exit_code=exit_code,
+                output=stdout.text(),
+                error=stderr.text(),
+                execution_time=execution_time,
+                status="completed"
+            )
+        except Exception as e:
+            execution_time = time.time() - start_time
+            logger.error(f"Error executing command: {str(e)}")
+            return CommandResult(
+                command=command_str,
+                exit_code=-1,
+                output=stdout.text(),
+                error=str(e),
+                execution_time=execution_time,
+                status="error"
+            )
+        finally:
+            if stream is not None:
+                _close_stream(stream)
 
     def run_commands(self, repo_dir: str, commands: List[Union[str, Command]]) -> List[CommandResult]:
         """
@@ -387,10 +674,10 @@ CMD ["/bin/bash"]
         # Start a container for the commands
         container_id = self.start_container(repo_dir)
         if not container_id:
-            error_msg = "Failed to start Docker container"
+            error_msg = self.last_error or "Failed to start Docker container"
             logger.error(error_msg)
             return [CommandResult(
-                command=str(cmd),
+                command=cmd.text if isinstance(cmd, Command) else str(cmd),
                 exit_code=-1,
                 output="",
                 error=error_msg,
@@ -400,17 +687,18 @@ CMD ["/bin/bash"]
 
         # Execute each command
         results = []
-        for cmd in commands:
-            result = self.execute_command(cmd)
-            results.append(result)
+        try:
+            for cmd in commands:
+                result = self.execute_command(cmd)
+                results.append(result)
 
-            # Stop execution if a command fails
-            if not result.is_success():
-                logger.warning(f"Command execution failed, stopping sequence: {result}")
-                break
-
-        # Stop the container
-        self.stop_container()
+                # Stop execution if a command fails
+                if not result.is_success():
+                    logger.warning(f"Command execution failed, stopping sequence: {result}")
+                    break
+        finally:
+            # Stop the container
+            self.stop_container()
 
         return results
 
@@ -463,11 +751,16 @@ CMD ["/bin/bash"]
             container = self.client.containers.get(self.container_id)
             container.stop(timeout=10)
             logger.info(f"Stopped Docker container {self.container_id}")
-            self.container_id = None
-            return True
+        except NotFound:
+            # The container already exited and was removed automatically.
+            logger.info(f"Docker container {self.container_id} is already gone")
         except DockerException as e:
             logger.error(f"Error stopping Docker container: {str(e)}")
             return False
+
+        self.container_id = None
+        self.container = None
+        return True
 
     def get_installation_script(self, commands: List[Union[str, Command]]) -> str:
         """
@@ -491,12 +784,15 @@ CMD ["/bin/bash"]
             else:
                 command_str = cmd
 
+            # Quote the announcement: commands may contain quotes of their own.
+            announcement = shlex.quote(f"[{i}/{len(commands)}] Executing: {command_str}")
             script_lines.extend([
-                f"echo '\\n[{i}/{len(commands)}] Executing: {command_str}'",
+                "echo",
+                f"echo {announcement}",
                 f"{command_str}"
             ])
 
-        script_lines.append("echo '\\nInstallation completed successfully!'")
+        script_lines.extend(["echo", "echo 'Installation completed successfully!'"])
         return "\n".join(script_lines)
 
     def execute_installation_script(self, repo_dir: str, script_content: str) -> CommandResult:
@@ -510,20 +806,6 @@ CMD ["/bin/bash"]
         Returns:
             Result of the script execution.
         """
-        # Start a container
-        container_id = self.start_container(repo_dir)
-        if not container_id:
-            error_msg = "Failed to start Docker container"
-            logger.error(error_msg)
-            return CommandResult(
-                command="Installation script",
-                exit_code=-1,
-                output="",
-                error=error_msg,
-                execution_time=0,
-                status="error"
-            )
-
         if self.test_mode:
             # In test mode, simulate script execution
             time.sleep(0.5)
@@ -536,52 +818,50 @@ CMD ["/bin/bash"]
                 status="completed"
             )
 
+        # Start a container
+        container_id = self.start_container(repo_dir)
+        if not container_id:
+            error_msg = self.last_error or "Failed to start Docker container"
+            logger.error(error_msg)
+            return CommandResult(
+                command="Installation script",
+                exit_code=-1,
+                output="",
+                error=error_msg,
+                execution_time=0,
+                status="error"
+            )
+
+        start_time = time.time()
         try:
-            # Create a temporary file for the script
-            temp_script = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
-            temp_script.write(script_content.encode("utf-8"))
-            temp_script.close()
-
-            # Give execute permission
-            os.chmod(temp_script.name, 0o755)
-
-            # Copy the script to the container
+            # Copy the script to the container. put_archive takes a tar archive.
+            script_name = "novasystem-install.sh"
+            script_bytes = script_content.encode("utf-8")
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w") as tar:
+                info = tarfile.TarInfo(name=script_name)
+                info.size = len(script_bytes)
+                info.mode = 0o755
+                info.mtime = int(time.time())
+                tar.addfile(info, io.BytesIO(script_bytes))
             container = self.client.containers.get(self.container_id)
-            with open(temp_script.name, "rb") as f:
-                container.put_archive("/app", f.read())
+            if not container.put_archive("/tmp", archive.getvalue()):
+                raise DockerException("Docker did not accept the installation script")
 
             # Execute the script
-            start_time = time.time()
-            exec_result = container.exec_run(f"/app/{os.path.basename(temp_script.name)}", tty=True, demux=True)
-            execution_time = time.time() - start_time
-
-            stdout = exec_result.output[0] or b""
-            stderr = exec_result.output[1] or b""
-
-            # Decode output
-            stdout_str = stdout.decode("utf-8", errors="replace")
-            stderr_str = stderr.decode("utf-8", errors="replace")
-
-            # Clean up
-            os.unlink(temp_script.name)
-            self.stop_container()
+            result = self.execute_command(f"{self._shell} /tmp/{script_name}")
 
             return CommandResult(
                 command="Installation script",
-                exit_code=exec_result.exit_code,
-                output=stdout_str,
-                error=stderr_str,
-                execution_time=execution_time,
-                status="completed"
+                exit_code=result.exit_code,
+                output=result.output,
+                error=result.error,
+                execution_time=result.execution_time,
+                status=result.status
             )
         except Exception as e:
-            execution_time = time.time() - start_time if 'start_time' in locals() else 0
+            execution_time = time.time() - start_time
             logger.error(f"Error executing installation script: {str(e)}")
-
-            # Clean up
-            if 'temp_script' in locals() and os.path.exists(temp_script.name):
-                os.unlink(temp_script.name)
-            self.stop_container()
 
             return CommandResult(
                 command="Installation script",
@@ -591,3 +871,7 @@ CMD ["/bin/bash"]
                 execution_time=execution_time,
                 status="error"
             )
+        finally:
+            # Clean up
+            if self.container_id:
+                self.stop_container()
